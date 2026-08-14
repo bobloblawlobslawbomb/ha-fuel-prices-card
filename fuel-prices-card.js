@@ -32,7 +32,7 @@
  * License: MIT — free to use, modify and share.
  * ========================================================================== */
 
-const FuelPricesCardVersion = '1.1.0';
+const FuelPricesCardVersion = '1.1.1';
 
 /* ---------------------------------------------------------------------------
  * Constants
@@ -247,16 +247,22 @@ class FuelPricesCard extends HTMLElement {
         no_attributes: true,
       });
       const hist = {};
-      (res || []).forEach((series, idx) => {
-        if (!Array.isArray(series) || !series.length) return;
+      // HA 2025+: response is an object keyed by entity_id with compressed
+      // points {s: state, a: attrs, lu: last_updated_epoch}. Older HA:
+      // array of series, each [{entity_id, state, last_changed}, ...].
+      const entries = Array.isArray(res)
+        ? res.map((series, idx) => [series[0]?.entity_id || ids[idx], series])
+        : Object.entries(res || {});
+      for (const [eid, series] of entries) {
+        if (!eid || !Array.isArray(series) || !series.length) continue;
         const pts = [];
         for (const st of series) {
-          const v = parseFloat(st.state);
+          const raw = st.state !== undefined ? st.state : st.s;
+          const v = parseFloat(raw);
           if (!isNaN(v)) pts.push(v);
         }
-        const eid = series[0].entity_id || ids[idx];
-        if (eid && pts.length >= 2) hist[eid] = this._downsample(pts, 120);
-      });
+        if (pts.length >= 2) hist[eid] = this._downsample(pts, 120);
+      }
       this._history = hist;
     } catch (err) {
       // History is a nice-to-have — never let it break the card.
