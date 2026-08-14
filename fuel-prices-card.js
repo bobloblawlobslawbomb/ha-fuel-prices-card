@@ -32,7 +32,7 @@
  * License: MIT — free to use, modify and share.
  * ========================================================================== */
 
-const FuelPricesCardVersion = '1.1.1';
+const FuelPricesCardVersion = '1.2.0';
 
 /* ---------------------------------------------------------------------------
  * Constants
@@ -783,6 +783,18 @@ FuelPricesCard.getStubConfig = () => ({ show_sparkline: true, display_unit: '$' 
 
 if (!customElements.get('fuel-prices-card')) {
   customElements.define('fuel-prices-card', FuelPricesCard);
+}
+
+/* Register with HA's card picker so the card appears under "Add card" —
+ * custom cards only show up in the picker if they self-register here. */
+window.customCards = window.customCards || [];
+if (!window.customCards.some((c) => c.type === 'fuel-prices-card')) {
+  window.customCards.push({
+    type: 'fuel-prices-card',
+    name: 'Fuel Prices Card',
+    description: 'Local NSW fuel prices — cheapest-first, colour-coded, with trend sparklines.',
+    preview: true,
+  });
 }
 
 /* Expose for debugging / HACS metadata */
