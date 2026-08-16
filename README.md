@@ -19,6 +19,11 @@ integration — local fuel prices, cheapest-first, with colour-coded pricing and
   position in the group, with a **price-ladder bar** showing how it compares.
 - **7-day trend sparklines** — pulled from the HA history WebSocket API
   (degrades gracefully — shows "no trend data" if history is unavailable).
+- **Map view** — toggle between the price list and a Leaflet map with
+  colour-coded station markers; click a marker for price, address and a
+  one-click *Stop tracking* action. Needs station coordinates, which the
+  [enhanced NSW Fuel Station integration](https://github.com/bobloblawlobslawbomb/ha-nsw-fuel-station)
+  exposes — without them the card stays in list view automatically.
 - **GUI editor** — configure the card visually in the card picker, no YAML
   required.
 - **Theme-aware** — uses HA CSS variables, so it matches any theme, light or
@@ -71,6 +76,7 @@ display_unit: '$'                # '$' → $2.11/L  |  'c' → 211¢ (default: '
 show_sparkline: true             # 7-day trend mini-charts (default: true)
 sparkline_days: 7                # history window for sparklines
 compact: false                   # tighter rows
+show_map: false                  # hide the map/list toggle (default: shown when coordinates exist)
 ```
 
 ## How it works
