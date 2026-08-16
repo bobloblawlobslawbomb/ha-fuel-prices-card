@@ -32,7 +32,7 @@
  * License: MIT — free to use, modify and share.
  * ========================================================================== */
 
-const FuelPricesCardVersion = '1.2.0';
+const FuelPricesCardVersion = '2.0.0';
 
 /* ---------------------------------------------------------------------------
  * Constants
@@ -130,7 +130,24 @@ class FuelPricesCard extends HTMLElement {
     this._historyAt = 0;
     this._activeFuel = null;
     this._prevPrices = {};
+    this._mode = null; // 'list' | 'map'
+    this._userMode = null; // explicit toggle choice (overrides default_mode)
+    this._map = null;
+    this._markers = new Map();
+    this._mapTiles = null;
+    this._leafletPromise = null;
+    this._mapFallback = false;
+    this._fittedIds = null;
     this._root = this.attachShadow({ mode: 'open' });
+    // Persistent skeleton: the map container lives OUTSIDE the re-rendered
+    // content so Leaflet isn't destroyed on every state update.
+    this._root.innerHTML = `
+      <style>${this._css()}</style>
+      <div class="card"></div>
+      <div class="map-root" hidden></div>
+    `;
+    this._cardEl = this._root.querySelector('.card');
+    this._mapEl = this._root.querySelector('.map-root');
   }
 
   /* ---------- Lovelace lifecycle ---------- */
@@ -150,6 +167,8 @@ class FuelPricesCard extends HTMLElement {
       show_sparkline: config.show_sparkline !== false,
       sparkline_days: Number(config.sparkline_days) || 7,
       compact: !!config.compact,
+      show_map: config.show_map !== false,
+      default_mode: ['list', 'map'].includes(config.default_mode) ? config.default_mode : 'auto',
     };
     this._activeFuel = null;
     this._render();
@@ -193,10 +212,14 @@ class FuelPricesCard extends HTMLElement {
         id: eid,
         name: cleanName(attrs.friendly_name, fuelLabel),
         stationName: attrs.station_name || cleanName(attrs.friendly_name, fuelLabel),
+        stationId: attrs.station_id ?? null,
         fuelType: fuelLabel,
         price: available ? price : null,
         available,
         brand,
+        latitude: attrs.latitude !== undefined ? Number(attrs.latitude) : null,
+        longitude: attrs.longitude !== undefined ? Number(attrs.longitude) : null,
+        address: attrs.address || null,
         lastUpdated: s.last_updated || null,
         spark: (this._history && this._history[eid]) || null,
       });
@@ -301,32 +324,57 @@ class FuelPricesCard extends HTMLElement {
     const range = min !== null && max !== null ? max - min : 0;
     const avg = prices.length ? prices.reduce((s, p) => s + p, 0) / prices.length : null;
 
-    this._root.innerHTML = `
-      <style>${this._css()}</style>
-      <div class="card ${this._config.compact ? 'compact' : ''}">
-        ${this._header(items)}
-        ${this._tabs(fuels)}
-        ${this._summary(rows, min, max, avg)}
-        ${this._rows(rows, min, range)}
-        ${this._footer(items)}
-      </div>
-    `;
+    const mode = this._resolveMode(items);
+    this._mode = mode;
 
-    this._root.querySelector('.tabs')?.addEventListener('click', (ev) => {
+    this._cardEl.className = 'card' + (this._config.compact ? ' compact' : '');
+    this._cardEl.innerHTML = `
+      ${this._header(items, mode)}
+      ${this._tabs(fuels)}
+      ${mode === 'map' ? '' : this._summary(rows, min, max, avg)}
+      ${mode === 'map' ? '' : this._rows(rows, min, range)}
+      ${this._footer(items)}
+    `;
+    this._mapEl.hidden = mode !== 'map';
+
+    this._cardEl.querySelector('.tabs')?.addEventListener('click', (ev) => {
       const chip = ev.target.closest('[data-fuel]');
       if (!chip) return;
       this._activeFuel = chip.dataset.fuel;
       this._render();
+      if (this._mode === 'map') this._trySyncMarkers();
     });
+
+    this._cardEl.querySelector('.mode-toggle')?.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-mode]');
+      if (!btn) return;
+      this._userMode = btn.dataset.mode;
+      this._render();
+      if (this._mode === 'map') this._ensureMap();
+    });
+
+    if (mode === 'map') this._ensureMap();
   }
 
-  _header(items) {
+  _resolveMode(items) {
+    if (this._userMode === 'list') return 'list';
+    if (!this._config.show_map || this._mapFallback) return 'list';
+    const hasCoords = items.some((i) => i.latitude !== null && i.longitude !== null);
+    if (!hasCoords) return 'list';
+    if (this._userMode === 'map') return 'map';
+    if (this._config.default_mode === 'list') return 'list';
+    return 'map'; // 'auto' → map when coordinates are available
+  }
+
+  _header(items, mode) {
     const title = this._config.title || 'Fuel Prices';
     const newest = items
       .filter((i) => i.lastUpdated)
       .map((i) => i.lastUpdated)
       .sort()
       .pop();
+    const hasCoords =
+      this._config.show_map && items.some((i) => i.latitude !== null && i.longitude !== null);
     return `
       <div class="header">
         <div class="header-icon"><ha-icon icon="mdi:fuel"></ha-icon></div>
@@ -334,6 +382,15 @@ class FuelPricesCard extends HTMLElement {
           <div class="title">${this._esc(title)}</div>
           ${newest ? `<div class="updated">updated ${this._esc(fmtTime(newest))}</div>` : ''}
         </div>
+        ${hasCoords ? `
+          <div class="mode-toggle">
+            <button class="mode-btn ${mode === 'list' ? 'active' : ''}" data-mode="list" title="List view">
+              <ha-icon icon="mdi:format-list-bulleted"></ha-icon>
+            </button>
+            <button class="mode-btn ${mode === 'map' ? 'active' : ''}" data-mode="map" title="Map view">
+              <ha-icon icon="mdi:map-marker-radius"></ha-icon>
+            </button>
+          </div>` : ''}
         ${items.length ? `<div class="count">${items.length} stations</div>` : ''}
       </div>
     `;
@@ -491,6 +548,184 @@ class FuelPricesCard extends HTMLElement {
     `;
   }
 
+  /* ---------- Map view (Leaflet) ---------- */
+
+  disconnectedCallback() {
+    if (this._map) {
+      this._map.remove();
+      this._map = null;
+      this._markers.clear();
+    }
+  }
+
+  _loadLeaflet() {
+    if (window.L && window.L.map) return Promise.resolve();
+    if (this._leafletPromise) return this._leafletPromise;
+    this._leafletPromise = new Promise((resolve, reject) => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
+      this._root.appendChild(link);
+      const script = document.createElement('script');
+      script.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+      script.onload = () => (window.L && window.L.map ? resolve() : reject(new Error('leaflet init failed')));
+      script.onerror = () => reject(new Error('leaflet CDN unreachable'));
+      (document.head || document.documentElement).appendChild(script);
+    });
+    return this._leafletPromise;
+  }
+
+  _trySyncMarkers() {
+    try {
+      this._syncMarkers();
+    } catch (err) {
+      // Leaflet can corrupt its renderer state (classic after the container
+      // has been hidden/reshown) and then every addLayer throws. Rebuild the
+      // map — the fresh-init path is reliable.
+      console.debug('[fuel-prices-card] map sync failed, rebuilding map', err);
+      this._rebuildMap();
+    }
+  }
+
+  _rebuildMap() {
+    if (this._map) {
+      this._map.remove();
+      this._map = null;
+    }
+    this._markers.clear();
+    this._fittedIds = null;
+    this._ensureMap();
+  }
+
+  _ensureMap() {
+    if (this._map) {
+      setTimeout(() => this._map.invalidateSize(), 30);
+      this._trySyncMarkers();
+      return;
+    }
+    this._loadLeaflet()
+      .then(() => {
+        if (this._map || !this._mapEl || this._mapEl.hidden) return;
+        const L = window.L;
+        this._map = L.map(this._mapEl, { zoomControl: true });
+        const dark = !!(this._hass && this._hass.themes && this._hass.themes.darkMode);
+        const style = dark ? 'dark_all' : 'light_all';
+        this._mapTiles = L.tileLayer(
+          `https://{s}.basemaps.cartocdn.com/${style}/{z}/{x}/{y}{r}.png`,
+          {
+            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+            maxZoom: 19,
+            subdomains: 'abcd',
+          }
+        ).addTo(this._map);
+        this._syncMarkers();
+        setTimeout(() => this._map && this._map.invalidateSize(), 60);
+      })
+      .catch(() => {
+        // Leaflet CDN unreachable → fall back to the list view.
+        this._mapFallback = true;
+        if (this._mode === 'map') {
+          this._mode = 'list';
+          this._render();
+        }
+      });
+  }
+
+  _syncMarkers() {
+    if (!this._map) return;
+    const L = window.L;
+    const items = this._collect().filter(
+      (i) => i.fuelType === this._activeFuel && i.latitude !== null && i.longitude !== null
+    );
+    const prices = items.filter((i) => i.available).map((i) => i.price);
+    const min = prices.length ? Math.min(...prices) : null;
+    const max = prices.length ? Math.max(...prices) : null;
+    const range = min !== null && max !== null ? max - min : 0;
+
+    const seen = new Set();
+    for (const item of items) {
+      seen.add(item.id);
+      const t = item.available && range > 0 ? (item.price - min) / range : 0;
+      const color = item.available ? tierColor(t) : 'var(--secondary-text-color, #9aa0a6)';
+      const opts = {
+        radius: 9,
+        fillColor: color,
+        color: '#ffffff',
+        weight: 2,
+        opacity: 1,
+        fillOpacity: 0.95,
+      };
+      let marker = this._markers.get(item.id);
+      if (!marker) {
+        marker = L.circleMarker([item.latitude, item.longitude], opts);
+        marker.bindPopup('', { closeButton: true, className: 'fpc-popup' });
+        marker.on('popupopen', () => {
+          if (marker._fpcItem) {
+            this._fillPopup(marker, marker._fpcItem);
+            this._bindPopupButtons();
+          }
+        });
+        marker.addTo(this._map);
+        this._markers.set(item.id, marker);
+      } else {
+        marker.setLatLng([item.latitude, item.longitude]);
+        marker.setStyle(opts);
+      }
+      marker._fpcItem = item;
+      if (marker.isPopupOpen()) this._fillPopup(marker, item);
+    }
+
+    for (const [id, marker] of this._markers) {
+      if (!seen.has(id)) {
+        this._map.removeLayer(marker);
+        this._markers.delete(id);
+      }
+    }
+
+    // Fit bounds only when the marker set changes (avoid zoom jumps on
+    // every price update).
+    const ids = [...this._markers.keys()].sort().join('|');
+    if (ids && ids !== this._fittedIds) {
+      const group = L.featureGroup([...this._markers.values()]);
+      this._map.fitBounds(group.getBounds().pad(0.25));
+      this._fittedIds = ids;
+    }
+  }
+
+  _fillPopup(marker, item) {
+    const unit = this._config.display_unit;
+    const price = fmtPrice(item.price, unit);
+    const address = item.address ? `<div class="fpc-pop-addr">${this._esc(item.address)}</div>` : '';
+    const stationId = item.stationId !== null ? item.stationId : '';
+    marker.setPopupContent(`
+      <div class="fpc-pop">
+        <div class="fpc-pop-name">${this._esc(item.name)}</div>
+        <div class="fpc-pop-price" style="color:${marker.options.fillColor}">${this._esc(price)}<span class="fpc-pop-unit">/L</span></div>
+        ${address}
+        <button class="fpc-pop-remove" data-station="${stationId}">Stop tracking</button>
+      </div>
+    `);
+  }
+
+  _bindPopupButtons() {
+    this._root.querySelectorAll('.fpc-pop-remove').forEach((btn) => {
+      btn.onclick = () => {
+        const stationId = Number(btn.dataset.station);
+        if (!stationId || !this._hass || !this._hass.callService) return;
+        const remaining = [
+          ...new Set(
+            this._collect()
+              .map((i) => i.stationId)
+              .filter((id) => id !== null && id !== stationId)
+          ),
+        ];
+        this._hass.callService('nsw_fuel_station', 'set_tracked_stations', {
+          station_ids: remaining,
+        });
+      };
+    });
+  }
+
   _esc(s) {
     return String(s == null ? '' : s)
       .replace(/&/g, '&amp;')
@@ -549,6 +784,58 @@ class FuelPricesCard extends HTMLElement {
         background: color-mix(in srgb, var(--fpc-text) 8%, transparent);
         padding: 3px 9px; border-radius: 999px; white-space: nowrap;
       }
+
+      /* view toggle (list / map) */
+      .mode-toggle {
+        display: inline-flex; gap: 2px; flex-shrink: 0;
+        background: rgba(31, 41, 51, .08);
+        background: color-mix(in srgb, var(--fpc-text) 8%, transparent);
+        padding: 3px; border-radius: 9px;
+      }
+      .mode-btn {
+        appearance: none; border: none; background: transparent;
+        color: var(--fpc-muted); width: 26px; height: 26px;
+        border-radius: 7px; cursor: pointer;
+        display: flex; align-items: center; justify-content: center;
+        transition: all .15s ease;
+      }
+      .mode-btn ha-icon { --mdc-icon-size: 16px; }
+      .mode-btn:hover { color: var(--fpc-accent); }
+      .mode-btn.active {
+        background: var(--fpc-bg); color: var(--fpc-accent);
+        box-shadow: 0 1px 3px rgba(0,0,0,.18);
+      }
+
+      /* map */
+      .map-root {
+        height: 420px; border-radius: 12px; overflow: hidden;
+        border: 1px solid var(--fpc-divider);
+        position: relative; z-index: 0; margin-top: 2px;
+      }
+      .card.compact + .map-root { height: 360px; }
+      .map-root .leaflet-popup-content-wrapper,
+      .map-root .leaflet-popup-tip {
+        background: var(--fpc-bg);
+        color: var(--fpc-text);
+        box-shadow: 0 2px 12px rgba(0,0,0,.28);
+        border-radius: 10px;
+      }
+      .map-root .leaflet-popup-content {
+        margin: 10px 12px;
+        font-family: var(--primary-font-family, -apple-system, 'Segoe UI', Roboto, sans-serif);
+      }
+      .map-root a.leaflet-popup-close-button { color: var(--fpc-muted); }
+      .fpc-pop-name { font-weight: 600; font-size: 13px; }
+      .fpc-pop-price { font-size: 17px; font-weight: 800; margin: 2px 0; font-variant-numeric: tabular-nums; }
+      .fpc-pop-unit { font-size: 10px; font-weight: 600; color: var(--fpc-muted); margin-left: 2px; }
+      .fpc-pop-addr { font-size: 11px; color: var(--fpc-muted); margin-bottom: 7px; }
+      .fpc-pop-remove {
+        appearance: none; border: none; cursor: pointer;
+        font: inherit; font-size: 11px; font-weight: 700;
+        color: #dc2626; background: rgba(220, 38, 38, .1);
+        padding: 5px 10px; border-radius: 7px; width: 100%;
+      }
+      .fpc-pop-remove:hover { background: rgba(220, 38, 38, .18); }
 
       /* tabs */
       .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
@@ -738,6 +1025,7 @@ class FuelPricesCardEditor extends HTMLElement {
           </select>
         </label>
         <label class="row"><input type="checkbox" id="fpc-spark" ${c.show_sparkline !== false ? 'checked' : ''}> Show 7-day price sparklines</label>
+        <label class="row"><input type="checkbox" id="fpc-map" ${c.show_map !== false ? 'checked' : ''}> Show map view (needs coordinates from the enhanced integration)</label>
         <label class="row"><input type="checkbox" id="fpc-compact" ${c.compact ? 'checked' : ''}> Compact rows</label>
         <label>Only show these fuel types
           <input type="text" id="fpc-fuels" value="${this._esc(fuel)}" placeholder="P95, Diesel, ULP… (blank = all)">
@@ -753,6 +1041,7 @@ class FuelPricesCardEditor extends HTMLElement {
     $('fpc-title').addEventListener('input', (e) => upd({ title: e.target.value }));
     $('fpc-unit').addEventListener('change', (e) => upd({ display_unit: e.target.value }));
     $('fpc-spark').addEventListener('change', (e) => upd({ show_sparkline: e.target.checked }));
+    $('fpc-map').addEventListener('change', (e) => upd({ show_map: e.target.checked }));
     $('fpc-compact').addEventListener('change', (e) => upd({ compact: e.target.checked }));
     $('fpc-fuels').addEventListener('change', (e) => {
       upd({
